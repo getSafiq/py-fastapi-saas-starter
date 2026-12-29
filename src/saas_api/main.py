@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
@@ -307,15 +307,19 @@ def create_app(settings: Settings | None = None, *, auto_create_tables: bool = T
 
     @app.get("/api/v1/audit-logs", response_model=list[AuditLogResponse], tags=["audit"])
     def list_audit_logs(
+        action: str | None = Query(default=None, description="Filter by exact audit action"),
+        actor_user_id: str | None = Query(default=None, description="Filter by actor user ID"),
+        limit: int = Query(default=100, ge=1, le=500, description="Max entries to return"),
+        offset: int = Query(default=0, ge=0, description="Number of entries to skip"),
         ctx: AuthContext = Depends(require_roles(Role.OWNER, Role.ADMIN)),
         db: Session = Depends(get_db),
     ) -> list[AuditLog]:
-        stmt = (
-            select(AuditLog)
-            .where(AuditLog.tenant_id == ctx.tenant_id)
-            .order_by(AuditLog.created_at.desc())
-            .limit(100)
-        )
+        stmt = select(AuditLog).where(AuditLog.tenant_id == ctx.tenant_id)
+        if action is not None:
+            stmt = stmt.where(AuditLog.action == action)
+        if actor_user_id is not None:
+            stmt = stmt.where(AuditLog.actor_user_id == actor_user_id)
+        stmt = stmt.order_by(AuditLog.created_at.desc()).offset(offset).limit(limit)
         return list(db.scalars(stmt).all())
 
     return app

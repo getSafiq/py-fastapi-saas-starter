@@ -121,3 +121,90 @@ async def test_rate_limit_middleware_enforces_429(tmp_path: Path) -> None:
         assert r2.status_code == 401
         assert r3.status_code == 429
         assert "Retry-After" in r3.headers
+
+
+async def test_audit_logs_pagination_and_filtering(tmp_path: Path) -> None:
+    app = _make_app(tmp_path)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        reg = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "tenant_name": "Acme Corp",
+                "tenant_slug": "acme-audit",
+                "email": "owner@acme.io",
+                "full_name": "Owner",
+                "password": "Password123!",
+            },
+        )
+        assert reg.status_code == 201
+        owner_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+        admin_res = await client.post(
+            "/api/v1/users",
+            headers=owner_headers,
+            json={
+                "email": "admin@acme.io",
+                "full_name": "Admin",
+                "password": "Password123!",
+                "role": "admin",
+            },
+        )
+        assert admin_res.status_code == 201
+        admin_id = admin_res.json()["id"]
+
+        login_admin = await client.post(
+            "/api/v1/auth/token",
+            data={"username": "acme-audit:admin@acme.io", "password": "Password123!"},
+        )
+        assert login_admin.status_code == 200
+        admin_headers = {"Authorization": f"Bearer {login_admin.json()['access_token']}"}
+
+        # Owner creates 2 projects, admin creates 1 project (5 total audit entries)
+        for name in ("P1", "P2"):
+            res = await client.post("/api/v1/projects", headers=owner_headers, json={"name": name})
+            assert res.status_code == 201
+        res_admin = await client.post(
+            "/api/v1/projects", headers=admin_headers, json={"name": "P3"}
+        )
+        assert res_admin.status_code == 201
+
+        all_logs = (await client.get("/api/v1/audit-logs", headers=owner_headers)).json()
+        assert len(all_logs) == 5
+
+        # Pagination: limit and offset return disjoint slices
+        page_1 = (
+            await client.get("/api/v1/audit-logs?limit=2&offset=0", headers=owner_headers)
+        ).json()
+        page_2 = (
+            await client.get("/api/v1/audit-logs?limit=2&offset=2", headers=owner_headers)
+        ).json()
+        assert len(page_1) == 2
+        assert len(page_2) == 2
+        assert {e["id"] for e in page_1}.isdisjoint({e["id"] for e in page_2})
+
+        # Action filter
+        created_logs = (
+            await client.get("/api/v1/audit-logs?action=project.created", headers=owner_headers)
+        ).json()
+        assert len(created_logs) == 3
+        assert all(entry["action"] == "project.created" for entry in created_logs)
+
+        # Actor filter
+        admin_logs = (
+            await client.get(f"/api/v1/audit-logs?actor_user_id={admin_id}", headers=owner_headers)
+        ).json()
+        assert len(admin_logs) == 1
+        assert admin_logs[0]["actor_user_id"] == admin_id
+        assert admin_logs[0]["action"] == "project.created"
+
+        # Invalid pagination bounds return 422
+        assert (
+            await client.get("/api/v1/audit-logs?limit=0", headers=owner_headers)
+        ).status_code == 422
+        assert (
+            await client.get("/api/v1/audit-logs?limit=501", headers=owner_headers)
+        ).status_code == 422
+        assert (
+            await client.get("/api/v1/audit-logs?offset=-1", headers=owner_headers)
+        ).status_code == 422
